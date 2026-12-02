@@ -100,7 +100,7 @@ jobs:
         # the log; without this, it isn't.
         run: |
           python --version
-          python -m pip show scapy flask pytest pytest-cov | Select-String -Pattern "Name|Version"
+          python -m pip show scapy flask pytest pytest-cov
 
       - name: Run tests with coverage
         # ``--cov-report=term-missing`` shows the uncovered lines
