@@ -54,6 +54,7 @@ Known limitations (also in README):
 
 from __future__ import annotations
 
+import json
 from typing import Final
 
 from ..config import DetectorConfig
@@ -259,10 +260,8 @@ def _detail_json(*, distinct_ports: int, window_seconds: float, sample_ports: li
     Uses ``json.dumps`` with default separators (", " and ": "). The
     alternative — compact separators — saves a few bytes per alert
     but makes the stored JSON harder to read when someone dumps the
-    database by hand. For a portfolio project, readability wins.
+    database by hand.
     """
-    import json  # local import: only used here, keeps top-of-file clean
-
     return json.dumps(
         {
             "distinct_ports": distinct_ports,

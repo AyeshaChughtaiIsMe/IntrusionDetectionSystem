@@ -24,11 +24,8 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from intrusionDetection.detectors.spike import PerSourceSpikeDetector
 from intrusionDetection.packet import PROTO_ICMP, PROTO_TCP, PROTO_UDP
-
 
 # ---------------------------------------------------------------------------
 # Firing behavior
@@ -56,7 +53,7 @@ def test_fires_only_once_after_threshold(make_obs, fast_config):
     """More packets past the threshold do not produce more alerts."""
     d = PerSourceSpikeDetector(fast_config)
     alerts = []
-    for i in range(100):
+    for _ in range(100):
         a = d.observe(make_obs(timestamp=100.0, dst_port=80))
         if a is not None:
             alerts.append(a)

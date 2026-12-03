@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "intrusion-detection"
-version = "0.1.0"
+version = "0.2.0"
 description = "Passive network intrusion detection: port scans, connection-rate brute force, and traffic spikes over live capture or pcap, with SQLite alerts and a read-only Flask dashboard."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "AyeshaChughtai" }]
-keywords = ["security", "ids", "intrusion-detection", "network", "scapy", "portfolio"]
+keywords = ["security", "ids", "intrusion-detection", "network", "scapy"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
@@ -29,6 +29,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
+    "ruff>=0.6",
 ]
 
 [project.scripts]
@@ -56,3 +57,51 @@ skip_covered = true
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.ruff.lint]
+# A deliberately broad select set, so the linter actually earns its
+# place rather than only catching syntax-adjacent issues. Each family:
+#   E/W  pycodestyle, F pyflakes, I import sorting, N pep8-naming,
+#   UP   pyupgrade, B bugbear, C4 comprehensions, SIM simplify,
+#   PL   pylint (C/E/R/W), RUF ruff-specific, BLE blind-except,
+#   PLC0415 (flagged below) is why the local imports carry explicit
+#   `# noqa: PLC0415` — selecting it keeps those noqas meaningful and
+#   RUF100 flags any that ever go stale.
+select = ["E", "W", "F", "I", "N", "UP", "B", "C4", "SIM", "PL", "RUF", "BLE"]
+ignore = [
+    # N999: the import package is `intrusionDetection` (camelCase). It
+    # is the established public import name (see README / pyproject);
+    # renaming it to snake_case would be a breaking change for the sake
+    # of a style rule. Documented, deliberate, ignored project-wide.
+    "N999",
+    # RUF001/002/003: the docstrings and comments deliberately use
+    # typographic characters (em dash "—", en dash "–", "×"). Those are
+    # intentional prose, not lookalike-ASCII mistakes, so the
+    # "ambiguous unicode" family is noise here.
+    "RUF001",
+    "RUF002",
+    "RUF003",
+    # PLR0913/PLR0917: the capture entry points (`run_capture`,
+    # `run_pcap`) take several parameters by design — interface/path,
+    # config, store, filter, stop conditions, and the event-recording
+    # flag. Callers pass them by keyword; the count is the honest shape
+    # of the API, not a smell, so the argument-count heuristics are
+    # disabled rather than worked around with a params object.
+    "PLR0913",
+    "PLR0917",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert on literal expected values (ports, counts, timestamps),
+# which is exactly what PLR2004 ("magic value in comparison") flags —
+# in a test, the literal *is* the specification, so the rule is noise.
+# Tests also build many small objects and long scenario bodies, so the
+# pylint size heuristics do not apply. PLC0415 (import-outside-top-
+# level) is likewise expected in tests: constructing scapy packets with
+# a local `from scapy... import` inside each test is the deliberate
+# convention (see tests/conftest.py), keeping scapy out of the module
+# import graph.
+"tests/*" = ["PLR2004", "PLR0915", "PLR0912", "PLC0415"]
+# The demo lazy-imports scapy inside its pcap-builder for the same
+# reason the tests do: scapy stays out of the module import graph.
+"examples/*" = ["PLC0415"]

@@ -62,12 +62,11 @@ from intrusionDetection.packet import (
     PROTO_ICMP,
     PROTO_TCP,
     PROTO_UDP,
-    PacketObservation,
     TCP_ACK,
     TCP_SYN,
+    PacketObservation,
 )
 from intrusionDetection.store import Alert, AlertStore
-
 
 # ---------------------------------------------------------------------------
 # Filesystem isolation
@@ -399,7 +398,7 @@ def synthetic_pcap(tmp_path: Path) -> Callable[..., Path]:
         # graph, so the conftest is importable even on a machine
         # without scapy (which is not a supported configuration, but
         # the principle is the same one packet.py uses).
-        from scapy.utils import wrpcap  # noqa: PLC0415
+        from scapy.utils import wrpcap
         path = tmp_path / "synthetic.pcap"
         wrpcap(str(path), list(packets))
         return path

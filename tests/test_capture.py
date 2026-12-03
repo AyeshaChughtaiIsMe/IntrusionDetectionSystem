@@ -53,26 +53,29 @@ The tests below are what's on our side of it.
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from intrusionDetection.capture import (
+    _EVENT_FLUSH_BATCH,
     CaptureError,
     CaptureStats,
     _classify_packet,
+    _event_kind,
+    _EventRecorder,
     run_capture,
     run_pcap,
 )
-from intrusionDetection.config import DetectorConfig
 from intrusionDetection.packet import (
     PROTO_ICMP,
     PROTO_TCP,
     PROTO_UDP,
+    TCP_ACK,
+    TCP_SYN,
+    PacketObservation,
 )
-
+from intrusionDetection.store import AlertStore
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -313,9 +316,8 @@ def test_run_capture_permission_error_becomes_capture_error(alerts_db, fast_conf
     with patch(
         "scapy.all.sniff",
         side_effect=PermissionError("no Npcap"),
-    ):
-        with pytest.raises(CaptureError) as excinfo:
-            run_capture(None, fast_config, alerts_db)
+    ), pytest.raises(CaptureError) as excinfo:
+        run_capture(None, fast_config, alerts_db)
     msg = str(excinfo.value).lower()
     assert "permission" in msg or "administrator" in msg
 
@@ -325,9 +327,8 @@ def test_run_capture_oserror_becomes_capture_error(alerts_db, fast_config):
     with patch(
         "scapy.all.sniff",
         side_effect=OSError("no such interface"),
-    ):
-        with pytest.raises(CaptureError) as excinfo:
-            run_capture(None, fast_config, alerts_db)
+    ), pytest.raises(CaptureError) as excinfo:
+        run_capture(None, fast_config, alerts_db)
     assert "interface" in str(excinfo.value).lower()
 
 
@@ -360,6 +361,93 @@ def test_classify_other_ip():
     from scapy.layers.inet import IP
     from scapy.packet import Raw
     assert _classify_packet(IP() / Raw(load=b"\x00\x00\x00\x00")) == "other_ip"
+
+
+# ---------------------------------------------------------------------------
+# _event_kind — the forensic event_kind vocabulary
+# ---------------------------------------------------------------------------
+
+
+def _obs(proto, tcp_flags=None, *, dst_port=80):
+    return PacketObservation(
+        timestamp=1.0, src_ip="10.0.0.5", dst_ip="10.0.0.9",
+        dst_port=dst_port, proto=proto, tcp_flags=tcp_flags,
+    )
+
+
+def test_event_kind_syn():
+    """A SYN with ACK clear is a connection attempt — ``"syn"``."""
+    assert _event_kind(_obs(PROTO_TCP, TCP_SYN)) == "syn"
+
+
+def test_event_kind_synack():
+    """SYN+ACK is a server accepting — ``"synack"``."""
+    assert _event_kind(_obs(PROTO_TCP, TCP_SYN | TCP_ACK)) == "synack"
+
+
+def test_event_kind_other_tcp_is_plain_tcp():
+    """A bare ACK (data/mid-connection) classifies as ``"tcp"``."""
+    assert _event_kind(_obs(PROTO_TCP, TCP_ACK)) == "tcp"
+
+
+def test_event_kind_tcp_without_flags_is_plain_tcp():
+    """A TCP observation with no flags falls back to ``"tcp"``, not a crash."""
+    assert _event_kind(_obs(PROTO_TCP, None)) == "tcp"
+
+
+def test_event_kind_udp_and_icmp_pass_through():
+    """Non-TCP protocols are their own kind."""
+    assert _event_kind(_obs(PROTO_UDP, dst_port=53)) == "udp"
+    assert _event_kind(_obs(PROTO_ICMP, dst_port=0)) == "icmp"
+
+
+# ---------------------------------------------------------------------------
+# _EventRecorder — buffering and batch flush
+# ---------------------------------------------------------------------------
+
+
+def test_event_recorder_flushes_remainder_on_explicit_flush(tmp_path):
+    """A sub-batch of records is persisted by the final ``flush()``.
+
+    Fewer than ``_EVENT_FLUSH_BATCH`` records stay buffered until
+    ``flush()`` is called — which the driver does in its ``finally`` —
+    so a run that stops mid-batch still persists every observation.
+    """
+    with AlertStore(tmp_path / "rec.db") as store:
+        stats = CaptureStats()
+        rec = _EventRecorder(store, stats)
+        for _ in range(5):
+            rec.record(_obs(PROTO_TCP, TCP_SYN, dst_port=22))
+        # Nothing written yet: the batch size is not reached.
+        assert store.count_events() == 0
+        rec.flush()
+        assert store.count_events() == 5
+        assert stats.events_written == 5
+
+
+def test_event_recorder_auto_flushes_at_batch_size(tmp_path):
+    """Reaching ``_EVENT_FLUSH_BATCH`` records triggers an automatic flush.
+
+    This proves the buffer does not grow without bound on a long run:
+    once a full batch accumulates it is written and the buffer resets,
+    so memory stays O(batch), not O(packets).
+    """
+    with AlertStore(tmp_path / "rec.db") as store:
+        stats = CaptureStats()
+        rec = _EventRecorder(store, stats)
+        for _ in range(_EVENT_FLUSH_BATCH):
+            rec.record(_obs(PROTO_TCP, TCP_SYN, dst_port=22))
+        # The batch boundary flushed without an explicit flush() call.
+        assert store.count_events() == _EVENT_FLUSH_BATCH
+        assert stats.events_written == _EVENT_FLUSH_BATCH
+
+
+def test_event_recorder_empty_flush_is_noop(tmp_path):
+    """Flushing an empty recorder writes nothing and does not error."""
+    with AlertStore(tmp_path / "rec.db") as store:
+        rec = _EventRecorder(store, CaptureStats())
+        rec.flush()
+        assert store.count_events() == 0
 
 
 # ---------------------------------------------------------------------------

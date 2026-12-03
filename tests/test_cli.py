@@ -53,14 +53,12 @@ output goes through ``capsys.readouterr()``.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
 from intrusionDetection.__main__ import main
 from intrusionDetection.store import Alert, AlertStore
-
 
 # ---------------------------------------------------------------------------
 # Top-level parser behavior
@@ -288,6 +286,89 @@ def test_replay_empty_pcap_exits_2(tmp_path, capsys):
     assert rc == 2
     err = capsys.readouterr().err
     assert "[error]" in err
+
+
+def test_replay_record_events_reports_count(tmp_path, capsys):
+    """``replay --record-events`` records a row per packet and reports it."""
+    pcap = tmp_path / "scan.pcap"
+    _write_scan_pcap(pcap)
+    db = tmp_path / "test.db"
+    rc = main(["replay", "--pcap", str(pcap), "--db", str(db), "--record-events"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "events recorded: 5" in out
+
+
+def test_replay_without_record_events_reports_zero(tmp_path, capsys):
+    """Without the flag the stats report zero events (the honest default)."""
+    pcap = tmp_path / "scan.pcap"
+    _write_scan_pcap(pcap)
+    rc = main(["replay", "--pcap", str(pcap), "--db", str(tmp_path / "t.db")])
+    assert rc == 0
+    assert "events recorded: 0" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# events
+# ---------------------------------------------------------------------------
+
+
+def test_events_empty_database_exits_0(tmp_path, capsys):
+    """``events`` on an empty DB exits 0 and hints at --record-events."""
+    db = tmp_path / "test.db"
+    main(["init", "--db", str(db)])
+    capsys.readouterr()
+    rc = main(["events", "--db", str(db)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "No events" in out
+    assert "--record-events" in out
+
+
+def test_events_with_rows_prints_table(tmp_path, capsys):
+    """``events`` prints the recorded observations after a recording replay."""
+    pcap = tmp_path / "scan.pcap"
+    _write_scan_pcap(pcap)
+    db = tmp_path / "test.db"
+    main(["replay", "--pcap", str(pcap), "--db", str(db), "--record-events"])
+    capsys.readouterr()
+    rc = main(["events", "--db", str(db)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "10.0.0.5" in out
+    assert "5 event(s)." in out
+
+
+def test_events_src_ip_filter(tmp_path, capsys):
+    """``events --src-ip`` filters to one source; a non-match is empty, exit 0."""
+    pcap = tmp_path / "scan.pcap"
+    _write_scan_pcap(pcap)
+    db = tmp_path / "test.db"
+    main(["replay", "--pcap", str(pcap), "--db", str(db), "--record-events"])
+    capsys.readouterr()
+
+    rc = main(["events", "--db", str(db), "--src-ip", "10.0.0.5"])
+    assert rc == 0
+    assert "5 event(s)." in capsys.readouterr().out
+
+    rc = main(["events", "--db", str(db), "--src-ip", "203.0.113.1"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "No events for src_ip 203.0.113.1" in out
+
+
+def test_events_bad_db_path_exits_2(tmp_path, capsys):
+    """An unusable ``--db`` (a directory) is a clean ``[error]``, exit 2.
+
+    Pins that the ``events`` subcommand converts a SQLite open failure
+    into a one-line error and usage exit code, the same contract the
+    ``alerts`` subcommand has — not a traceback.
+    """
+    a_dir = tmp_path / "not_a_db"
+    a_dir.mkdir()
+    rc = main(["events", "--db", str(a_dir)])
+    assert rc == 2
+    assert "[error]" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

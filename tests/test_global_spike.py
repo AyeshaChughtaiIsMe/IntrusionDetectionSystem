@@ -45,7 +45,6 @@ from intrusionDetection.detectors.global_spike import (
 )
 from intrusionDetection.packet import PROTO_ICMP, PROTO_TCP, PROTO_UDP
 
-
 # ---------------------------------------------------------------------------
 # Firing behavior
 # ---------------------------------------------------------------------------

@@ -54,8 +54,6 @@ are high-count and fast; scenarios are the opposite.
 
 from __future__ import annotations
 
-import pytest
-
 from intrusionDetection.capture import run_pcap
 from intrusionDetection.config import DetectorConfig
 from intrusionDetection.detectors import build_detectors
@@ -65,7 +63,6 @@ from intrusionDetection.packet import (
     PacketObservation,
 )
 from intrusionDetection.store import AlertStore
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -135,7 +132,7 @@ def test_scenario_ssh_spray(synthetic_pcap, tmp_path):
         p.time = 100.0 + i * 0.05
         pkts.append(p)
     pcap = synthetic_pcap(packets=pkts)
-    alerts, stats = _run_scenario(pcap, tmp_path)
+    alerts, _stats = _run_scenario(pcap, tmp_path)
     detectors = [a.detector for a in alerts]
     assert "brute_force" in detectors
     assert "port_scan" not in detectors
@@ -167,7 +164,7 @@ def test_scenario_nmap_syn_scan(synthetic_pcap, tmp_path):
         p.time = 100.0 + i * 0.01
         pkts.append(p)
     pcap = synthetic_pcap(packets=pkts)
-    alerts, stats = _run_scenario(pcap, tmp_path)
+    alerts, _stats = _run_scenario(pcap, tmp_path)
     detectors = [a.detector for a in alerts]
     assert "port_scan" in detectors
     assert detectors.count("port_scan") == 1
@@ -202,7 +199,7 @@ def test_scenario_distributed_dos(synthetic_pcap, tmp_path):
             pkt.time = 100.0 + src_idx * 0.004 + p * 0.0001
             pkts.append(pkt)
     pcap = synthetic_pcap(packets=pkts)
-    alerts, stats = _run_scenario(pcap, tmp_path)
+    alerts, _stats = _run_scenario(pcap, tmp_path)
     detectors = [a.detector for a in alerts]
     assert "global_spike" in detectors
     assert "spike" not in detectors
@@ -250,7 +247,7 @@ def test_scenario_benign_browsing(synthetic_pcap, tmp_path):
         p.time = base + dns_idx * 5.0
         pkts.append(p)
     pcap = synthetic_pcap(packets=pkts)
-    alerts, stats = _run_scenario(pcap, tmp_path)
+    alerts, _stats = _run_scenario(pcap, tmp_path)
     assert alerts == [], (
         f"benign browsing produced alerts: "
         f"{[(a.detector, a.summary) for a in alerts]}"
@@ -284,7 +281,7 @@ def test_scenario_mixed_attacks(synthetic_pcap, tmp_path):
         p.time = 220.0 + i * 0.1
         pkts.append(p)
     pcap = synthetic_pcap(packets=pkts)
-    alerts, stats = _run_scenario(pcap, tmp_path)
+    alerts, _stats = _run_scenario(pcap, tmp_path)
     detectors = [a.detector for a in alerts]
     assert "port_scan" in detectors
     assert "brute_force" in detectors

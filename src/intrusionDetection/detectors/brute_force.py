@@ -107,7 +107,7 @@ class BruteForceDetector:
         self._syn_windows: dict[str, list[tuple[float, int]]] = {}
         self._last_alert: dict[str, float] = {}
 
-    def observe(self, obs: PacketObservation) -> Alert | None:
+    def observe(self, obs: PacketObservation) -> Alert | None:  # noqa: PLR0911 - documented 6-step filter chain, each step an early return
         """Track one observation; return an alert if brute force detected.
 
         Returns ``None`` for the common case. Raises ``ValueError`` for

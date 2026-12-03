@@ -1,6 +1,6 @@
 """intrusionDetection — passive network intrusion detection.
 
-A portfolio project demonstrating detection logic for port scans,
+A project demonstrating detection logic for port scans,
 connection-rate brute force, and traffic spikes, over live capture or
 pcap replay, with SQLite alert storage and a read-only Flask dashboard.
 

@@ -14,8 +14,9 @@ dist/
 *.egg-info/
 *.egg
 
-# Test / coverage artifacts
+# Test / coverage / lint artifacts
 .pytest_cache/
+.ruff_cache/
 .coverage
 .coverage.*
 htmlcov/

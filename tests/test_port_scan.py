@@ -36,11 +36,8 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from intrusionDetection.detectors.port_scan import PortScanDetector
-from intrusionDetection.packet import PROTO_ICMP, PROTO_TCP, PROTO_UDP
-
+from intrusionDetection.packet import PROTO_TCP, PROTO_UDP
 
 # ---------------------------------------------------------------------------
 # Firing behavior

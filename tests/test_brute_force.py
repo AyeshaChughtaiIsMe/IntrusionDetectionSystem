@@ -36,15 +36,12 @@ import pytest
 
 from intrusionDetection.detectors.brute_force import BruteForceDetector
 from intrusionDetection.packet import (
-    PROTO_ICMP,
     PROTO_TCP,
-    PROTO_UDP,
     TCP_ACK,
     TCP_FIN,
     TCP_RST,
     TCP_SYN,
 )
-
 
 # ---------------------------------------------------------------------------
 # Firing behavior
@@ -74,7 +71,7 @@ def test_fires_only_once_after_threshold(make_tcp_syn, fast_config):
     """More attempts past the threshold do not produce more alerts."""
     d = BruteForceDetector(fast_config)
     alerts = []
-    for i in range(50):
+    for _ in range(50):
         a = d.observe(make_tcp_syn(timestamp=100.0, dst_port=22))
         if a is not None:
             alerts.append(a)

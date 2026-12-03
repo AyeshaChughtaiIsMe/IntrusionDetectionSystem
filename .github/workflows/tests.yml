@@ -41,6 +41,33 @@ on:
     branches: [main]
 
 jobs:
+  lint:
+    # Ruff's result does not depend on OS or Python version, so it runs
+    # once on Ubuntu rather than across the test matrix. It is a
+    # separate job (not a step in `test`) so a style failure is
+    # reported distinctly from a test failure, and the two run in
+    # parallel. The config lives in pyproject.toml's [tool.ruff]; this
+    # job just enforces it on every push and pull request.
+    name: lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        # Install only ruff, not the whole package: linting needs the
+        # source and the config, not the runtime dependencies. The
+        # version floor matches the dev extra in pyproject.toml.
+        run: python -m pip install "ruff>=0.6"
+
+      - name: Run ruff
+        run: ruff check .
+
   test:
     name: ${{ matrix.os }} / py${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}

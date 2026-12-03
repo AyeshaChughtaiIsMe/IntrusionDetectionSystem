@@ -39,7 +39,6 @@ from intrusionDetection.store import (
     format_ts,
 )
 
-
 # ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
@@ -125,10 +124,9 @@ def test_store_context_manager_closes_on_exception(tmp_path):
     post-close state.
     """
     store_ref = None
-    with pytest.raises(RuntimeError):
-        with AlertStore(tmp_path / "alerts.db") as store:
-            store_ref = store
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), AlertStore(tmp_path / "alerts.db") as store:
+        store_ref = store
+        raise RuntimeError("boom")
     with pytest.raises(RuntimeError, match="not open"):
         _ = store_ref.conn
     assert store_ref._conn is None
@@ -277,6 +275,98 @@ def test_count_alerts_after_writes(seeded_store):
 
 
 # ---------------------------------------------------------------------------
+# Event reads (recent_events / count_events)
+# ---------------------------------------------------------------------------
+
+
+def _seed_events(store):
+    """Write a known set of events: two sources, three rows, known times.
+
+    - t=100, 10.0.0.5 -> :22  syn
+    - t=200, 10.0.0.5 -> :22  syn
+    - t=300, 10.0.0.6 -> :80  tcp
+
+    Chosen so ordering (newest first), the ``src_ip`` filter (5 has two
+    rows, 6 has one), and ``count_events`` each have an unambiguous
+    expected result.
+    """
+    store.write_events([
+        EventRow(timestamp=100.0, src_ip="10.0.0.5", dst_ip="10.0.0.9",
+                 dst_port=22, proto="tcp", event_kind="syn"),
+        EventRow(timestamp=200.0, src_ip="10.0.0.5", dst_ip="10.0.0.9",
+                 dst_port=22, proto="tcp", event_kind="syn"),
+        EventRow(timestamp=300.0, src_ip="10.0.0.6", dst_ip="10.0.0.9",
+                 dst_port=80, proto="tcp", event_kind="tcp"),
+    ])
+
+
+def test_recent_events_returns_newest_first(alerts_db):
+    """Events come back in descending timestamp order."""
+    _seed_events(alerts_db)
+    events = alerts_db.recent_events(limit=10)
+    assert [e.timestamp for e in events] == [300.0, 200.0, 100.0]
+
+
+def test_recent_events_respects_limit(alerts_db):
+    """``limit`` caps the number of rows, newest kept."""
+    _seed_events(alerts_db)
+    events = alerts_db.recent_events(limit=2)
+    assert len(events) == 2
+    assert events[0].timestamp == 300.0
+
+
+def test_recent_events_src_ip_filter(alerts_db):
+    """``src_ip`` filters to one source — the forensic pivot."""
+    _seed_events(alerts_db)
+    events = alerts_db.recent_events(limit=10, src_ip="10.0.0.5")
+    assert len(events) == 2
+    assert {e.src_ip for e in events} == {"10.0.0.5"}
+    assert {e.dst_port for e in events} == {22}
+
+
+def test_recent_events_src_ip_filter_no_match(alerts_db):
+    """A source with no events returns an empty list, not an error."""
+    _seed_events(alerts_db)
+    assert alerts_db.recent_events(limit=10, src_ip="203.0.113.1") == []
+
+
+def test_recent_events_rejects_nonpositive_limit(alerts_db):
+    """A non-positive limit raises ``ValueError`` (same contract as alerts)."""
+    _seed_events(alerts_db)
+    with pytest.raises(ValueError) as excinfo:
+        alerts_db.recent_events(limit=0)
+    assert "limit" in str(excinfo.value).lower()
+    with pytest.raises(ValueError):
+        alerts_db.recent_events(limit=-5)
+
+
+def test_recent_events_on_empty_store_returns_empty(alerts_db):
+    """An empty database returns an empty list, not None."""
+    assert alerts_db.recent_events() == []
+
+
+def test_recent_events_round_trips_all_fields(alerts_db):
+    """Every ``EventRow`` field survives write + read back."""
+    original = EventRow(
+        timestamp=42.5, src_ip="10.0.0.5", dst_ip="10.0.0.9",
+        dst_port=3389, proto="tcp", event_kind="synack",
+    )
+    alerts_db.write_events([original])
+    assert alerts_db.recent_events(limit=1)[0] == original
+
+
+def test_count_events_on_empty_store(alerts_db):
+    """``count_events`` returns 0 on a fresh database."""
+    assert alerts_db.count_events() == 0
+
+
+def test_count_events_after_writes(alerts_db):
+    """``count_events`` reflects the actual number of rows."""
+    _seed_events(alerts_db)
+    assert alerts_db.count_events() == 3
+
+
+# ---------------------------------------------------------------------------
 # Transactions (the public ``AlertStore.transaction()`` context manager)
 # ---------------------------------------------------------------------------
 
@@ -302,31 +392,29 @@ def test_transaction_rolls_back_on_exception(alerts_db):
     objects is the point: the test pins the transactional guarantee
     at the transaction layer, not the value-object layer.
     """
-    with pytest.raises(sqlite3.IntegrityError):
-        with alerts_db.transaction() as conn:
-            conn.execute(
-                "INSERT INTO events (timestamp, src_ip, dst_ip, dst_port, proto, event_kind) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (1.0, "a", "b", 22, "tcp", "syn"),
-            )
-            conn.execute(
-                "INSERT INTO events (timestamp, src_ip, dst_ip, dst_port, proto, event_kind) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (2.0, "c", "d", "not a port", "tcp", "syn"),
-            )
+    with pytest.raises(sqlite3.IntegrityError), alerts_db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO events (timestamp, src_ip, dst_ip, dst_port, proto, event_kind) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (1.0, "a", "b", 22, "tcp", "syn"),
+        )
+        conn.execute(
+            "INSERT INTO events (timestamp, src_ip, dst_ip, dst_port, proto, event_kind) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (2.0, "c", "d", "not a port", "tcp", "syn"),
+        )
     (n,) = alerts_db.conn.execute("SELECT COUNT(*) FROM events").fetchone()
     assert n == 0
 
 
 def test_transaction_recovers_after_rollback(alerts_db):
     """After a rolled-back transaction, the store is still usable."""
-    with pytest.raises(sqlite3.IntegrityError):
-        with alerts_db.transaction() as conn:
-            conn.execute(
-                "INSERT INTO events (timestamp, src_ip, dst_ip, dst_port, proto, event_kind) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (1.0, "a", "b", "not a port", "tcp", "syn"),
-            )
+    with pytest.raises(sqlite3.IntegrityError), alerts_db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO events (timestamp, src_ip, dst_ip, dst_port, proto, event_kind) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (1.0, "a", "b", "not a port", "tcp", "syn"),
+        )
     # The store must still accept a valid write afterwards.
     alerts_db.write_events([
         EventRow(timestamp=1.0, src_ip="a", dst_ip="b",
@@ -431,7 +519,8 @@ def test_schema_rejects_bad_severity(alerts_db):
     """The ``severity`` CHECK fires on direct SQL with a bad value."""
     with pytest.raises(sqlite3.IntegrityError):
         alerts_db.conn.execute(
-            "INSERT INTO alerts (timestamp, detector, src_ip, dst_ip, severity, summary, detail_json) "
+            "INSERT INTO alerts "
+            "(timestamp, detector, src_ip, dst_ip, severity, summary, detail_json) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (1.0, "t", "10.0.0.1", None, "critical", "x", "{}"),
         )

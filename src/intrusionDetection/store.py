@@ -106,11 +106,11 @@ public method with a clear docstring.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator, Sequence
 
 # ---------------------------------------------------------------------------
 # Schema
@@ -168,7 +168,7 @@ from typing import Iterator, Sequence
 #                     columns because the shape is detector-specific
 #                     and we do not want a table with 30 nullable
 #                     columns. Tradeoff: not directly queryable in SQL
-#                     without json_extract; for a portfolio project the
+#                     without json_extract; for a project the
 #                     dashboard does the parsing in Python, which is
 #                     fine. If a future feature needs SQL-level
 #                     querying of detail, sqlite's JSON1 extension is
@@ -382,7 +382,7 @@ class AlertStore:
         self._path = Path(path)
         self._conn: sqlite3.Connection | None = None
 
-    def __enter__(self) -> "AlertStore":
+    def __enter__(self) -> AlertStore:
         self.open()
         return self
 
@@ -440,7 +440,9 @@ class AlertStore:
         error message says exactly what to do.
         """
         if self._conn is None:
-            raise RuntimeError("AlertStore is not open; use `with AlertStore(...)` or call open() first")
+            raise RuntimeError(
+                "AlertStore is not open; use `with AlertStore(...)` or call open() first"
+            )
         return self._conn
 
     @contextmanager
@@ -514,7 +516,7 @@ class AlertStore:
             assert rowid is not None  # INSERT always produces one
             return rowid
 
-    def write_events(self, events: Sequence["EventRow"]) -> None:
+    def write_events(self, events: Sequence[EventRow]) -> None:
         """Insert a batch of events in one transaction.
 
         Batched because detectors produce bursts: a port scan produces
@@ -580,6 +582,60 @@ class AlertStore:
         (n,) = self.conn.execute("SELECT COUNT(*) FROM alerts").fetchone()
         return int(n)
 
+    def recent_events(self, limit: int = 100, src_ip: str | None = None) -> list[EventRow]:
+        """Return the most recent ``limit`` events, newest first.
+
+        ``src_ip`` optionally filters to one source — the analyst's
+        "show me what this host did" pivot after seeing an alert. The
+        filter uses the ``idx_events_src_ip`` index; without it the
+        query is a timestamp-ordered scan, which the
+        ``idx_events_timestamp`` index serves.
+
+        Returns ``EventRow`` value objects, reconstructed from the
+        stored columns, for the same reason ``recent_alerts`` returns
+        ``Alert`` objects: the read model and the write model are the
+        same types, so a caller never has to know the column order.
+        """
+        if limit <= 0:
+            raise ValueError(f"limit must be > 0, got {limit!r}")
+        if src_ip is None:
+            rows = self.conn.execute(
+                """
+                SELECT timestamp, src_ip, dst_ip, dst_port, proto, event_kind
+                FROM events
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT timestamp, src_ip, dst_ip, dst_port, proto, event_kind
+                FROM events
+                WHERE src_ip = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (src_ip, limit),
+            ).fetchall()
+        return [
+            EventRow(
+                timestamp=r[0],
+                src_ip=r[1],
+                dst_ip=r[2],
+                dst_port=r[3],
+                proto=r[4],
+                event_kind=r[5],
+            )
+            for r in rows
+        ]
+
+    def count_events(self) -> int:
+        """Total event count. 0 unless a capture ran with event recording on."""
+        (n,) = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()
+        return int(n)
+
 
 __all__ = ["Alert", "AlertStore", "EventRow"]
 
@@ -594,4 +650,4 @@ def format_ts(ts: float) -> str:
     a one-function module, which is worse than a short section in an
     existing one.
     """
-    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat(timespec="seconds")

@@ -28,7 +28,6 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 from typing import Any, Final
 
-
 # Default sensitive ports for the brute-force detector. These are the
 # ports where "many connection attempts from one source" is a credible
 # signal of credential guessing or connection-rate abuse. It is
@@ -42,6 +41,11 @@ from typing import Any, Final
 # POP3(110), VNC(5900), MySQL(3306), PostgreSQL(5432), Redis(6379),
 # MongoDB(27017).
 _DEFAULT_SENSITIVE_PORTS: Final = (21, 22, 23, 25, 110, 143, 3306, 3389, 5432, 5900, 6379, 27017)
+
+# The highest valid TCP/UDP port. A port is valid when ``0 < port <=
+# _MAX_PORT``. Named rather than written inline so the range check in
+# ``__post_init__`` reads as a rule, not a magic number.
+_MAX_PORT: Final = 65535
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,13 +95,16 @@ class DetectorConfig:
     # --- Brute-force detector (connection-rate to sensitive ports) ------
     # Alert when one source makes >= this many connection attempts to
     # the same sensitive port within the window. "Connection attempt"
-    # here means: an observed TCP SYN (or any TCP packet with the SYN
-    # flag set and the ACK flag clear). We do not currently inspect
-    # flags — see the note in the brute-force detector module. For the
-    # current implementation, every TCP packet to a sensitive port from
-    # one source counts. That over-counts relative to a SYN-only
-    # detector (completed connections include the data packets), which
-    # is a false-positive risk we accept and document.
+    # here means exactly one thing: an observed TCP SYN with the ACK
+    # flag clear — the first packet of a handshake. The detector reads
+    # ``tcp_flags`` and counts SYN-only packets; a SYN-ACK from the
+    # server, a mid-connection ACK, and every data packet are all
+    # excluded. Counting SYN-only (rather than every TCP packet to the
+    # port) is what keeps a single legitimate SSH session — handshake
+    # plus many data packets — from registering as dozens of
+    # "attempts." See the brute-force detector module docstring for the
+    # full rationale and the known limitations (connection reuse
+    # defeats it; a SYN flood also trips it).
     brute_force_min_attempts: int = 10
     brute_force_window_seconds: float = 30.0
     brute_force_cooldown_seconds: float = 120.0
@@ -147,22 +154,28 @@ class DetectorConfig:
         """
         for f in fields(self):
             value = getattr(self, f.name)
-            if f.name.endswith(("_seconds", "_ports", "_packets", "_attempts")) and not f.name.endswith("_sensitive_ports"):
-                if isinstance(value, (int, float)) and value <= 0:
-                    raise ValueError(
-                        f"DetectorConfig.{f.name} must be > 0, got {value!r}"
-                    )
+            is_positive_scalar_field = f.name.endswith(
+                ("_seconds", "_ports", "_packets", "_attempts")
+            ) and not f.name.endswith("_sensitive_ports")
+            if (
+                is_positive_scalar_field
+                and isinstance(value, (int, float))
+                and value <= 0
+            ):
+                raise ValueError(
+                    f"DetectorConfig.{f.name} must be > 0, got {value!r}"
+                )
         if not self.brute_force_sensitive_ports:
             raise ValueError("DetectorConfig.brute_force_sensitive_ports must not be empty")
         for port in self.brute_force_sensitive_ports:
-            if not (0 < port < 65536):
+            if not (0 < port <= _MAX_PORT):
                 raise ValueError(
                     f"DetectorConfig.brute_force_sensitive_ports contains "
-                    f"out-of-range port {port!r} (must be 1..65535)"
+                    f"out-of-range port {port!r} (must be 1..{_MAX_PORT})"
                 )
 
     @classmethod
-    def from_overrides(cls, **overrides: Any) -> "DetectorConfig":
+    def from_overrides(cls, **overrides: Any) -> DetectorConfig:
         """Build a config with defaults, then apply ``overrides``.
 
         This is the CLI's entry point: argparse collects only the flags

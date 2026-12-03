@@ -18,16 +18,24 @@ testable: a test calls ``create_app(tmp_db)`` and uses Flask's
 filesystem or starting a server. A module-level app would be a single
 shared object whose state leaks between tests.
 
-Two routes, not more:
+Three routes, not more:
 
 - ``GET /`` — an HTML table of the most recent alerts. This is the
   human view.
-- ``GET /api/alerts`` — the same data as JSON, with a ``?limit=``
-  parameter. This is the machine view, and it is what a future
-  integration (a Slack bot, a Grafana panel) would poll.
+- ``GET /api/alerts`` — the same alert data as JSON, with a
+  ``?limit=`` parameter. This is the machine view, and it is what a
+  future integration (a Slack bot, a Grafana panel) would poll.
+- ``GET /api/events`` — the recorded observations as JSON, with
+  ``?limit=`` and ``?src_ip=`` parameters. This is the forensic
+  pivot: given an alert's source IP, it returns the raw packet
+  metadata that source produced. It is JSON-only (no HTML view)
+  because the event table is a drill-down an analyst reaches
+  programmatically from an alert, not a page a human browses — and
+  it is empty unless the capture/replay was run with
+  ``--record-events``.
 
 Adding more routes (per-detector pages, a stats page, a live-refresh
-WebSocket) is tempting and out of scope. The two routes are enough to
+WebSocket) is tempting and out of scope. These routes are enough to
 demonstrate the data flow and the read model; a bigger dashboard is
 a different project.
 
@@ -83,8 +91,8 @@ Known limitations (also in README):
   alert's context. If you'd rather have auto-refresh for the demo
   appeal, say so — it's one tag.
 - **No styling.** The HTML is a plain table with a small inline
-  stylesheet. No CSS framework, no JavaScript. This is a portfolio
-  project, not a product; the HTML demonstrates the data, not the
+  stylesheet. No CSS framework, no JavaScript. This is a project,
+  not a product; the HTML demonstrates the data, not the
   frontend skill.
 - **The error page is minimal.** When the store cannot be opened,
   the HTML response is a one-line message, not a full error page
@@ -107,8 +115,7 @@ from typing import Any
 
 from flask import Flask, Response, jsonify, render_template_string, request
 
-from .store import Alert, AlertStore, format_ts
-
+from .store import Alert, AlertStore, EventRow, format_ts
 
 # The HTML template is a module-level constant so the route function
 # body stays about data, not markup. Using Flask's render_template_string
@@ -128,7 +135,8 @@ _INDEX_TEMPLATE = """\
     body { font-family: monospace; margin: 1.5em; color: #222; }
     h1 { font-size: 1.2em; }
     table { border-collapse: collapse; width: 100%; }
-    th, td { border-bottom: 1px solid #ddd; padding: 0.35em 0.6em; text-align: left; vertical-align: top; }
+    th, td { border-bottom: 1px solid #ddd; padding: 0.35em 0.6em;
+             text-align: left; vertical-align: top; }
     th { background: #f4f4f4; }
     .sev-high { color: #b00020; font-weight: bold; }
     .sev-medium { color: #a15c00; }
@@ -234,6 +242,29 @@ def _alert_to_dict(alert: Alert) -> dict[str, Any]:
         "dst_ip": alert.dst_ip,
         "summary": alert.summary,
         "detail": detail,
+    }
+
+
+def _event_to_dict(event: EventRow) -> dict[str, Any]:
+    """Serialize an ``EventRow`` for the JSON API.
+
+    This is the forensic-context counterpart to ``_alert_to_dict``.
+    An ``EventRow`` is already flat packet metadata — there is no
+    nested ``detail_json`` to parse — so the serialization is a
+    straight field copy plus the ISO timestamp the UI wants. The
+    shape intentionally mirrors ``_alert_to_dict``'s connection
+    fields (``src_ip``, ``dst_ip``, ``timestamp``, ``timestamp_iso``)
+    so a client can line up an alert with the events it came from
+    without a field-name translation table.
+    """
+    return {
+        "timestamp": event.timestamp,
+        "timestamp_iso": format_ts(event.timestamp),
+        "src_ip": event.src_ip,
+        "dst_ip": event.dst_ip,
+        "dst_port": event.dst_port,
+        "proto": event.proto,
+        "event_kind": event.event_kind,
     }
 
 
@@ -401,6 +432,65 @@ def create_app(db_path: str | Path) -> Flask:
                 "total": total,
                 "limit": limit,
                 "alerts": [_alert_to_dict(a) for a in rows],
+            }
+        )
+
+    @app.get("/api/events")
+    def api_events() -> Any:
+        """JSON view of recorded observations (forensic context).
+
+        This endpoint only returns rows if captures/replays were run
+        with ``--record-events``; otherwise the ``events`` table is
+        empty and ``count`` is 0. It is the dashboard's answer to
+        "what traffic produced this alert?" — a client reads an
+        alert's ``src_ip`` from ``/api/alerts`` and then polls
+        ``/api/events?src_ip=<ip>`` to pull the matching packet
+        metadata.
+
+        Parameters:
+
+        - ``?limit=N`` caps rows (default 50, max 1000), same ceiling
+          and same OOM rationale as ``/api/alerts``.
+        - ``?src_ip=<ip>`` filters to one source. It is an exact
+          match, not a prefix; the store builds a parameterized query
+          so the value is never interpolated into SQL.
+
+        The ``src_ip`` filter is intentionally the only filter: it is
+        the pivot an analyst actually uses. Filtering by port or proto
+        is a ``curl | jq`` away on the returned rows and does not earn
+        a query parameter.
+        """
+        raw_limit = request.args.get("limit", "50")
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return jsonify({"error": f"limit must be an integer, got {raw_limit!r}"}), 400
+        if limit < 1:
+            return jsonify({"error": f"limit must be >= 1, got {limit}"}), 400
+        limit = min(limit, 1000)
+
+        # An empty ``?src_ip=`` (present but blank) is treated as "no
+        # filter," not "match the empty string," because the latter can
+        # never match a real observation and a blank query arg is almost
+        # always a client that built the URL without a value.
+        src_ip = request.args.get("src_ip") or None
+
+        store, error = _open_store_or_error(db)
+        if error is not None:
+            return error
+        assert store is not None
+        try:
+            rows = store.recent_events(limit=limit, src_ip=src_ip)
+            total = store.count_events()
+        finally:
+            store.close()
+        return jsonify(
+            {
+                "count": len(rows),
+                "total": total,
+                "limit": limit,
+                "src_ip": src_ip,
+                "events": [_event_to_dict(e) for e in rows],
             }
         )
 

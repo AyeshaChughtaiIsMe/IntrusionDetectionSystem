@@ -61,8 +61,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import sys
-from pathlib import Path
-from typing import Any, Final, Sequence
+from collections.abc import Sequence
+from typing import Any, Final
 
 from .capture import CaptureError, CaptureStats, run_capture, run_pcap
 from .config import DetectorConfig
@@ -85,7 +85,7 @@ _EXIT_USAGE: Final = 2
 # named ``spike_global_min_packets`` produces ``--spike-global-min-packets``
 # with no human-friendly description. A hand-written help string per
 # flag would read better but would be a second source of truth to
-# maintain alongside the dataclass. For a portfolio project, the
+# maintain alongside the dataclass. For a project, the
 # derived form is the honest tradeoff: the flags are self-describing
 # if you know the config, and the config is documented.
 
@@ -209,6 +209,11 @@ def _print_stats(stats: CaptureStats) -> None:
     print(f"packets observed: {stats.packets_observed}")
     print(f"packets skipped: {stats.packets_skipped}")
     print(f"alerts written: {stats.alerts_written}")
+    # events_written is zero unless the run was started with
+    # --record-events. Printing it unconditionally is honest: a reader
+    # who sees "events recorded: 0" knows forensic capture was off,
+    # rather than wondering whether the feature ran and found nothing.
+    print(f"events recorded: {stats.events_written}")
     print("packets by proto:")
     for key in sorted(stats.packets_by_proto):
         print(f"  {key}: {stats.packets_by_proto[key]}")
@@ -232,6 +237,23 @@ def _print_alert_row(row_num: int, alert: Any) -> None:
     )
 
 
+def _print_event_row(row_num: int, event: Any) -> None:
+    """Print one observation row as a fixed-width line.
+
+    Columns: timestamp, proto, kind, src_ip, dst_ip:dst_port. This is
+    the forensic view — the raw packet metadata that produced the
+    alerts — so it shows the connection tuple an analyst pivots on,
+    not a human summary. Mirrors ``_print_alert_row``'s formatting so
+    the two tables read consistently in the same terminal.
+    """
+    ts = format_ts(event.timestamp)
+    dst = f"{event.dst_ip}:{event.dst_port}"
+    print(
+        f"{row_num:>4}  {ts}  {event.proto:<4}  {event.event_kind:<6}  "
+        f"{event.src_ip:<15}  {dst}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Subcommand implementations
 # ---------------------------------------------------------------------------
@@ -249,6 +271,7 @@ def _cmd_capture(args: argparse.Namespace) -> int:
                 bpf_filter=args.filter,
                 stop_after_packets=args.stop_after_packets,
                 stop_after_seconds=args.stop_after_seconds,
+                record_events=args.record_events,
             )
     except CaptureError as e:
         print(f"[error] {e}", file=sys.stderr)
@@ -276,6 +299,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
                 store=store,
                 bpf_filter=args.filter,
                 stop_after_packets=args.stop_after_packets,
+                record_events=args.record_events,
             )
     except FileNotFoundError as e:
         print(f"[error] {e}", file=sys.stderr)
@@ -308,7 +332,7 @@ def _cmd_alerts(args: argparse.Namespace) -> int:
     except (ValueError, RuntimeError) as e:
         print(f"[error] {e}", file=sys.stderr)
         return _EXIT_USAGE
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - deliberate: a bad DB path becomes a clean error, not a traceback
         # sqlite3.OperationalError is a subclass of Exception; catching
         # broadly here is deliberate because the dashboard/store
         # surface is small and a traceback from "wrong DB path" is
@@ -334,6 +358,51 @@ def _cmd_alerts(args: argparse.Namespace) -> int:
     return _EXIT_OK
 
 
+def _cmd_events(args: argparse.Namespace) -> int:
+    """``events`` — dump recorded observations. Always exits 0 on success.
+
+    This is the forensic-pivot command. Given an alert's source IP
+    (from the ``alerts`` subcommand or the dashboard), an analyst runs
+    ``events --src-ip <ip>`` to see the raw packet metadata that
+    source produced — the "what traffic led to this alert?" question
+    the ``events`` table exists to answer. With no ``--src-ip`` it
+    dumps the most recent observations across all sources.
+
+    Exits 0 even when empty, for the same reason as ``alerts``: an
+    empty events table (recording was off, or nothing matched the
+    filter) is a normal result, not an error. The common reason for
+    "no events" is that the capture/replay ran without
+    ``--record-events``; the empty-result message says so, because a
+    user who expected rows and got none most often forgot the flag.
+    """
+    try:
+        with AlertStore(args.db) as store:
+            rows = store.recent_events(limit=args.limit, src_ip=args.src_ip)
+    except (ValueError, RuntimeError) as e:
+        print(f"[error] {e}", file=sys.stderr)
+        return _EXIT_USAGE
+    except Exception as e:  # noqa: BLE001 - deliberate: a bad DB path becomes a clean error, not a traceback
+        # Same broad catch as _cmd_alerts: a bad DB path should be a
+        # one-line error, not a traceback. Scoped to this subcommand.
+        print(f"[error] could not read database {args.db!r}: {e}", file=sys.stderr)
+        return _EXIT_USAGE
+
+    if not rows:
+        scope = f" for src_ip {args.src_ip}" if args.src_ip else ""
+        print(
+            f"No events{scope} in {args.db}. "
+            f"(Was the capture/replay run with --record-events?)"
+        )
+        return _EXIT_OK
+
+    print(f"{'#':>4}  {'timestamp':<19}  {'prot':<4}  {'kind':<6}  {'src_ip':<15}  dst")
+    print("-" * 80)
+    for i, event in enumerate(rows, start=1):
+        _print_event_row(i, event)
+    print(f"\n{len(rows)} event(s).")
+    return _EXIT_OK
+
+
 def _cmd_dashboard(args: argparse.Namespace) -> int:
     """``dashboard`` — start the Flask app. Blocks until Ctrl-C."""
     # Local import: dashboard imports Flask, which is a runtime dep
@@ -349,7 +418,7 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
         # Flask's dev server handles Ctrl-C internally and returns;
         # this is defensive in case a future Flask version propagates.
         return _EXIT_OK
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - deliberate: a bad DB path becomes a clean error, not a traceback
         print(f"[error] could not start dashboard: {e}", file=sys.stderr)
         return _EXIT_USAGE
     return _EXIT_OK
@@ -364,7 +433,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             # file with tables so a subsequent dashboard invocation
             # works.
             pass
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - deliberate: a bad DB path becomes a clean error, not a traceback
         print(f"[error] could not create database {args.db!r}: {e}", file=sys.stderr)
         return _EXIT_USAGE
     print(f"Initialized database at {args.db}")
@@ -414,10 +483,30 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_capture.add_argument("--iface", default=None, help="interface name (default: scapy's choice)")
-    p_capture.add_argument("--db", default=_DEFAULT_DB, help=f"SQLite database path (default: {_DEFAULT_DB})")
-    p_capture.add_argument("--filter", default=None, help="BPF filter (libpcap syntax, e.g. 'tcp port 22')")
-    p_capture.add_argument("--stop-after-packets", type=int, default=None, help="stop after N packets")
-    p_capture.add_argument("--stop-after-seconds", type=float, default=None, help="stop after N seconds")
+    p_capture.add_argument(
+        "--db", default=_DEFAULT_DB,
+        help=f"SQLite database path (default: {_DEFAULT_DB})",
+    )
+    p_capture.add_argument(
+        "--filter", default=None,
+        help="BPF filter (libpcap syntax, e.g. 'tcp port 22')",
+    )
+    p_capture.add_argument(
+        "--stop-after-packets", type=int, default=None,
+        help="stop after N packets",
+    )
+    p_capture.add_argument(
+        "--stop-after-seconds", type=float, default=None,
+        help="stop after N seconds",
+    )
+    p_capture.add_argument(
+        "--record-events",
+        action="store_true",
+        help=(
+            "persist every observation to the events table for forensic "
+            "context (off by default; adds a per-packet write cost)"
+        ),
+    )
     _add_config_flags(p_capture)
     p_capture.set_defaults(func=_cmd_capture)
 
@@ -428,9 +517,24 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Does not require elevation. Reads a pcap, applies detectors, writes alerts.",
     )
     p_replay.add_argument("--pcap", required=True, help="path to a .pcap or .pcapng file")
-    p_replay.add_argument("--db", default=_DEFAULT_DB, help=f"SQLite database path (default: {_DEFAULT_DB})")
+    p_replay.add_argument(
+        "--db", default=_DEFAULT_DB,
+        help=f"SQLite database path (default: {_DEFAULT_DB})",
+    )
     p_replay.add_argument("--filter", default=None, help="BPF filter (libpcap syntax)")
-    p_replay.add_argument("--stop-after-packets", type=int, default=None, help="stop after N packets")
+    p_replay.add_argument(
+        "--stop-after-packets", type=int, default=None,
+        help="stop after N packets",
+    )
+    p_replay.add_argument(
+        "--record-events",
+        action="store_true",
+        help=(
+            "persist every observation to the events table for forensic "
+            "context (off by default; enables the `events` subcommand "
+            "and the dashboard's event view)"
+        ),
+    )
     _add_config_flags(p_replay)
     p_replay.set_defaults(func=_cmd_replay)
 
@@ -440,9 +544,31 @@ def _build_parser() -> argparse.ArgumentParser:
         help="print recent alerts from the database",
         description="Always exits 0 on a successful read, even if there are no alerts.",
     )
-    p_alerts.add_argument("--db", default=_DEFAULT_DB, help=f"SQLite database path (default: {_DEFAULT_DB})")
+    p_alerts.add_argument(
+        "--db", default=_DEFAULT_DB,
+        help=f"SQLite database path (default: {_DEFAULT_DB})",
+    )
     p_alerts.add_argument("--limit", type=int, default=50, help="max rows to print (default: 50)")
     p_alerts.set_defaults(func=_cmd_alerts)
+
+    # -- events --
+    p_events = sub.add_parser(
+        "events",
+        help="print recorded observations (forensic context for alerts)",
+        description=(
+            "Dumps rows from the events table, most recent first. Rows "
+            "exist only for captures/replays run with --record-events. "
+            "Filter by --src-ip to see the traffic a given source "
+            "produced. Always exits 0 on a successful read."
+        ),
+    )
+    p_events.add_argument(
+        "--db", default=_DEFAULT_DB,
+        help=f"SQLite database path (default: {_DEFAULT_DB})",
+    )
+    p_events.add_argument("--limit", type=int, default=50, help="max rows to print (default: 50)")
+    p_events.add_argument("--src-ip", default=None, help="only show events from this source IP")
+    p_events.set_defaults(func=_cmd_events)
 
     # -- dashboard --
     p_dash = sub.add_parser(
@@ -450,7 +576,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="start the read-only Flask dashboard",
         description="Reads the alerts database and serves HTML + JSON. Ctrl-C to stop.",
     )
-    p_dash.add_argument("--db", default=_DEFAULT_DB, help=f"SQLite database path (default: {_DEFAULT_DB})")
+    p_dash.add_argument(
+        "--db", default=_DEFAULT_DB,
+        help=f"SQLite database path (default: {_DEFAULT_DB})",
+    )
     p_dash.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
     p_dash.add_argument("--port", type=int, default=5000, help="bind port (default: 5000)")
     p_dash.set_defaults(func=_cmd_dashboard)
@@ -459,9 +588,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser(
         "init",
         help="create an empty alerts database and exit",
-        description="Creates the schema so the dashboard can be started before any capture has run.",
+        description=(
+            "Creates the schema so the dashboard can be started "
+            "before any capture has run."
+        ),
     )
-    p_init.add_argument("--db", default=_DEFAULT_DB, help=f"SQLite database path (default: {_DEFAULT_DB})")
+    p_init.add_argument(
+        "--db", default=_DEFAULT_DB,
+        help=f"SQLite database path (default: {_DEFAULT_DB})",
+    )
     p_init.set_defaults(func=_cmd_init)
 
     return parser

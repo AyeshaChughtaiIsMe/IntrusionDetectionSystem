@@ -76,7 +76,7 @@ Known limitations (also in README):
   detector. On a busy link the driver will fall behind (scapy's
   ``prn`` callback runs in the capture thread, and Python is slow
   enough that at high pps the socket buffer overflows and packets are
-  dropped by the kernel, invisibly to us). For a portfolio project on
+  dropped by the kernel, invisibly to us). For a project on
   a home link this is fine; for production use, the right answer is a
   C-based capture library (libpcap directly, or a compiled tool) and
   Python for detection only. Documented so nobody trusts this on a
@@ -93,14 +93,15 @@ Known limitations (also in README):
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Final
+from typing import Any, Final
 
 from .config import DetectorConfig
 from .detectors import Detector, build_detectors
-from .packet import PROTO_ICMP, PROTO_TCP, PROTO_UDP, from_scapy
-from .store import AlertStore
+from .packet import PROTO_TCP, TCP_ACK, TCP_SYN, from_scapy
+from .store import AlertStore, EventRow
 
 
 class CaptureError(RuntimeError):
@@ -139,6 +140,12 @@ class CaptureStats:
 
     alerts_written: int = 0
     """Alerts that the driver wrote to the store."""
+
+    events_written: int = 0
+    """Observation rows written to the ``events`` table. Zero unless the
+    run was started with event recording on (``--record-events``). This
+    is the forensic-context count: how many observations were persisted
+    so an analyst can later ask what traffic produced a given alert."""
 
     packets_by_proto: dict[str, int] = field(default_factory=dict)
     """Counts keyed by ``"tcp"``, ``"udp"``, ``"icmp"``, ``"other_ip"``,
@@ -181,7 +188,7 @@ class _StopSignal:
     reason: str = ""
 
 
-class _StopCapture(Exception):
+class _StopCapture(Exception):  # noqa: N818 - control-flow signal, not an error condition
     """Internal signal to stop ``sniff()`` cleanly.
 
     Raised from the ``prn`` callback when a stop condition is met.
@@ -204,7 +211,7 @@ def _new_stats() -> CaptureStats:
     site is exactly the kind of omission a test would not catch until
     the CLI's JSON dump had a missing key.
     """
-    return CaptureStats(packets_by_proto={k: 0 for k in _PROTO_KEYS})
+    return CaptureStats(packets_by_proto=dict.fromkeys(_PROTO_KEYS, 0))
 
 
 def _classify_packet(pkt: Any) -> str:
@@ -238,11 +245,86 @@ def _classify_packet(pkt: Any) -> str:
     return "other_ip"
 
 
+_EVENT_FLUSH_BATCH: Final = 500
+
+
+def _event_kind(obs: Any) -> str:
+    """Classify a ``PacketObservation`` into a short forensic ``event_kind``.
+
+    The ``event_kind`` column is what lets an analyst scan the events
+    table and see the *shape* of the traffic without re-deriving it
+    from flags: ``"syn"`` (a connection attempt — the brute-force and
+    scan signature), ``"synack"`` (a server accepting), ``"tcp"`` (any
+    other TCP packet, e.g. data/ACK), ``"udp"``, or ``"icmp"``.
+
+    Keeping this a small, closed vocabulary (rather than, say, the raw
+    flags byte) is the same discipline as the rest of the store: the
+    events table is for *review*, and a human reviewing it wants a word,
+    not a bitmask. The raw flags are deliberately not stored — see the
+    store module docstring on keeping the schema minimal.
+    """
+    if obs.proto == PROTO_TCP and obs.tcp_flags is not None:
+        is_syn = bool(obs.tcp_flags & TCP_SYN)
+        is_ack = bool(obs.tcp_flags & TCP_ACK)
+        if is_syn and not is_ack:
+            return "syn"
+        if is_syn and is_ack:
+            return "synack"
+        return "tcp"
+    return obs.proto
+
+
+class _EventRecorder:
+    """Buffers ``EventRow`` objects and flushes them to the store in batches.
+
+    Why buffer rather than write per observation: the store module's
+    docstring names per-packet SQLite writes as the cost that keeps the
+    events table off by default. Batching amortizes that — one
+    transaction per ``_EVENT_FLUSH_BATCH`` observations instead of one
+    per observation — so event recording is affordable enough to be a
+    flag the operator can turn on, not a rewrite.
+
+    The buffer is flushed when it reaches the batch size and once more
+    at the end of the run (``flush()`` in the driver's ``finally``), so
+    a run that stops mid-batch (packet limit, Ctrl-C) still persists
+    every observation it recorded. Each flush is its own transaction
+    (``AlertStore.write_events``), so a crash loses at most the current
+    partial batch, never a committed one.
+    """
+
+    def __init__(self, store: AlertStore, stats: CaptureStats) -> None:
+        self._store = store
+        self._stats = stats
+        self._buffer: list[EventRow] = []
+
+    def record(self, obs: Any) -> None:
+        self._buffer.append(
+            EventRow(
+                timestamp=obs.timestamp,
+                src_ip=obs.src_ip,
+                dst_ip=obs.dst_ip,
+                dst_port=obs.dst_port,
+                proto=obs.proto,
+                event_kind=_event_kind(obs),
+            )
+        )
+        if len(self._buffer) >= _EVENT_FLUSH_BATCH:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._buffer:
+            return
+        self._store.write_events(self._buffer)
+        self._stats.events_written += len(self._buffer)
+        self._buffer = []
+
+
 def _drive_one(
     pkt: Any,
     detectors: list[Detector],
     store: AlertStore,
     stats: CaptureStats,
+    recorder: _EventRecorder | None = None,
 ) -> None:
     """Process one scapy packet through the full pipeline.
 
@@ -273,6 +355,13 @@ def _drive_one(
         return
     stats.packets_observed += 1
 
+    # Record the observation for forensic context, if enabled. This
+    # happens for *every* observation, not just ones that trip a
+    # detector, because the analyst's question — "what traffic
+    # surrounded this alert?" — needs the benign packets too.
+    if recorder is not None:
+        recorder.record(obs)
+
     for detector in detectors:
         alert = detector.observe(obs)
         if alert is not None:
@@ -287,6 +376,7 @@ def _make_prn(
     stop_now: Callable[[], bool],
     stop_reason: Callable[[], str],
     signal: _StopSignal,
+    recorder: _EventRecorder | None = None,
 ) -> Callable[[Any], None]:
     """Build the ``prn`` callback.
 
@@ -307,7 +397,7 @@ def _make_prn(
             signal.fired = True
             signal.reason = stop_reason()
             raise _StopCapture()
-        _drive_one(pkt, detectors, store, stats)
+        _drive_one(pkt, detectors, store, stats, recorder)
 
     return prn
 
@@ -319,6 +409,7 @@ def run_capture(
     bpf_filter: str | None = None,
     stop_after_packets: int | None = None,
     stop_after_seconds: float | None = None,
+    record_events: bool = False,
 ) -> CaptureStats:
     """Capture live traffic on ``iface`` and drive detectors.
 
@@ -388,9 +479,7 @@ def run_capture(
     def stop_now() -> bool:
         if stop_after_packets is not None and stats.packets_seen >= stop_after_packets:
             return True
-        if deadline is not None and time.monotonic() >= deadline:
-            return True
-        return False
+        return deadline is not None and time.monotonic() >= deadline
 
     def stop_reason() -> str:
         # Priority: packet cap first (the user-set hard limit), then
@@ -400,7 +489,8 @@ def run_capture(
             return "packet_limit"
         return "duration"
 
-    prn = _make_prn(detectors, store, stats, stop_now, stop_reason, signal)
+    recorder = _EventRecorder(store, stats) if record_events else None
+    prn = _make_prn(detectors, store, stats, stop_now, stop_reason, signal, recorder)
 
     try:
         # ``sniff`` is blocking. The ``prn`` callback raises
@@ -437,6 +527,16 @@ def run_capture(
             f"names with `python -c \"from scapy.all import get_if_list; "
             f"print(get_if_list())\"`."
         ) from e
+    finally:
+        # Persist any buffered events regardless of how the run ended
+        # (clean stop, packet limit, Ctrl-C). Each flush is its own
+        # transaction, so this cannot corrupt a committed batch. On the
+        # CaptureError paths the function has already raised, so this
+        # finally runs before the exception propagates — the few
+        # observations seen before a late interface error are still
+        # saved, which is the forensically useful behavior.
+        if recorder is not None:
+            recorder.flush()
 
 
 def run_pcap(
@@ -445,6 +545,7 @@ def run_pcap(
     store: AlertStore,
     bpf_filter: str | None = None,
     stop_after_packets: int | None = None,
+    record_events: bool = False,
 ) -> CaptureStats:
     """Replay a pcap file through the detectors.
 
@@ -522,8 +623,9 @@ def run_pcap(
         kind = _classify_packet(pkt)
         if kind != "non_ip":
             ip_packets_seen += 1
-        _drive_one(pkt, detectors, store, stats)
+        _drive_one(pkt, detectors, store, stats, recorder)
 
+    recorder = _EventRecorder(store, stats) if record_events else None
     try:
         sniff(offline=str(p), filter=bpf_filter, prn=prn, store=False)
         stats.stop_reason = signal.reason if signal.fired else "end_of_pcap"
@@ -537,6 +639,11 @@ def run_pcap(
         # user's perspective. Convert to CaptureError so the CLI's
         # "bad file" message covers it.
         raise CaptureError(f"Could not read pcap {p}: {e}") from e
+    finally:
+        # Flush buffered events whether the replay finished, hit the
+        # packet limit, or was interrupted. See run_capture's finally.
+        if recorder is not None:
+            recorder.flush()
 
     if stats.packets_seen > 0 and ip_packets_seen == 0:
         # The user pointed us at a real file, we read it, and there

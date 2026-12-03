@@ -40,11 +40,8 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from intrusionDetection.dashboard import create_app
-from intrusionDetection.store import Alert, AlertStore
-
+from intrusionDetection.store import Alert, AlertStore, EventRow
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -66,12 +63,13 @@ def _get_text(app, path):
 # ---------------------------------------------------------------------------
 
 
-def test_create_app_registers_two_routes(alerts_db_path):
-    """The app has the two documented routes (plus Flask's static route)."""
+def test_create_app_registers_documented_routes(alerts_db_path):
+    """The app has the three documented routes (plus Flask's static route)."""
     app = create_app(alerts_db_path)
     rules = sorted(str(r) for r in app.url_map.iter_rules())
     assert "/" in rules
     assert "/api/alerts" in rules
+    assert "/api/events" in rules
 
 
 def test_create_app_does_not_require_an_open_store(alerts_db_path):
@@ -294,6 +292,103 @@ def test_api_respects_limit(alerts_db_path):
     data = app.test_client().get("/api/alerts?limit=2").get_json()
     assert data["count"] == 2
     assert data["total"] == 5  # total is unaffected by limit
+
+
+# ---------------------------------------------------------------------------
+# Events API (/api/events) — the forensic pivot
+# ---------------------------------------------------------------------------
+
+
+def _write_events(path, rows):
+    """Write ``EventRow`` tuples ``(t, src, dst, port, proto, kind)`` to ``path``."""
+    with AlertStore(path) as s:
+        s.write_events([
+            EventRow(timestamp=t, src_ip=src, dst_ip=dst,
+                     dst_port=port, proto=proto, event_kind=kind)
+            for (t, src, dst, port, proto, kind) in rows
+        ])
+
+
+def test_api_events_empty_database(alerts_db_path):
+    """With no recorded events the endpoint returns an empty, well-formed body."""
+    with AlertStore(alerts_db_path):
+        pass
+    r = create_app(alerts_db_path).test_client().get("/api/events")
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["count"] == 0
+    assert data["total"] == 0
+    assert data["src_ip"] is None
+    assert data["events"] == []
+
+
+def test_api_events_populated_newest_first(alerts_db_path):
+    """Events are returned newest-first with the documented fields."""
+    _write_events(alerts_db_path, [
+        (100.0, "10.0.0.5", "10.0.0.9", 22, "tcp", "syn"),
+        (200.0, "10.0.0.6", "10.0.0.9", 80, "tcp", "tcp"),
+    ])
+    data = create_app(alerts_db_path).test_client().get("/api/events").get_json()
+    assert data["count"] == 2
+    first = data["events"][0]
+    assert first["timestamp"] == 200.0
+    assert first["src_ip"] == "10.0.0.6"
+    assert first["dst_port"] == 80
+    assert first["proto"] == "tcp"
+    assert first["event_kind"] == "tcp"
+    assert "2" in first["timestamp_iso"]  # ISO string present
+
+
+def test_api_events_src_ip_filter(alerts_db_path):
+    """``?src_ip=`` filters to one source — the drill-down from an alert."""
+    _write_events(alerts_db_path, [
+        (100.0, "10.0.0.5", "10.0.0.9", 22, "tcp", "syn"),
+        (150.0, "10.0.0.5", "10.0.0.9", 22, "tcp", "syn"),
+        (200.0, "10.0.0.6", "10.0.0.9", 80, "tcp", "tcp"),
+    ])
+    client = create_app(alerts_db_path).test_client()
+    data = client.get("/api/events?src_ip=10.0.0.5").get_json()
+    assert data["src_ip"] == "10.0.0.5"
+    assert data["count"] == 2
+    assert {e["src_ip"] for e in data["events"]} == {"10.0.0.5"}
+    # total is the whole table, not the filtered subset.
+    assert data["total"] == 3
+
+
+def test_api_events_blank_src_ip_is_no_filter(alerts_db_path):
+    """A present-but-empty ``?src_ip=`` is treated as no filter, not match-empty."""
+    _write_events(alerts_db_path, [
+        (100.0, "10.0.0.5", "10.0.0.9", 22, "tcp", "syn"),
+    ])
+    data = create_app(alerts_db_path).test_client().get("/api/events?src_ip=").get_json()
+    assert data["src_ip"] is None
+    assert data["count"] == 1
+
+
+def test_api_events_bad_limit_returns_400(alerts_db_path):
+    """A non-integer ``limit`` is a client error (400), same as /api/alerts."""
+    with AlertStore(alerts_db_path):
+        pass
+    r = create_app(alerts_db_path).test_client().get("/api/events?limit=abc")
+    assert r.status_code == 400
+    assert "error" in r.get_json()
+
+
+def test_api_events_zero_limit_returns_400(alerts_db_path):
+    """A non-positive ``limit`` is a client error (400)."""
+    with AlertStore(alerts_db_path):
+        pass
+    r = create_app(alerts_db_path).test_client().get("/api/events?limit=0")
+    assert r.status_code == 400
+
+
+def test_api_events_over_max_limit_clamps_to_1000(alerts_db_path):
+    """``?limit=99999`` is clamped to 1000, the same OOM ceiling as alerts."""
+    with AlertStore(alerts_db_path):
+        pass
+    r = create_app(alerts_db_path).test_client().get("/api/events?limit=99999")
+    assert r.status_code == 200
+    assert r.get_json()["limit"] == 1000
 
 
 # ---------------------------------------------------------------------------

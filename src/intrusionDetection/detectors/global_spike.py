@@ -105,7 +105,7 @@ class GlobalSpikeDetector:
     window is ~7.5M float entries, ~60MB. This detector is the
     memory hotspot at high rates. At that scale, a production tool
     would use a counting bloom filter or a sampled counter rather
-    than a full list — but for a portfolio project on a home lab
+    than a full list — but for a project on a home lab
     link (thousands of pps, hundreds of thousands of entries in a
     5s window, a few MB), the list is fine and vastly simpler.
     Documented so nobody runs this on a saturated 10 Gbps link and
@@ -151,7 +151,10 @@ class GlobalSpikeDetector:
         if count < cfg.spike_global_min_packets:
             return None
 
-        if self._last_alert is not None and (now - self._last_alert) < cfg.spike_global_cooldown_seconds:
+        if (
+            self._last_alert is not None
+            and (now - self._last_alert) < cfg.spike_global_cooldown_seconds
+        ):
             return None
 
         self._last_alert = now
